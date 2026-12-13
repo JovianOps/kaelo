@@ -22,8 +22,8 @@ $ kaelo run example.klo
 kaelo exists for the things CPython cannot give an embedded host: no null, no manual
 memory, no garbage collector (so no frame-time spikes), a small deterministic
 runtime you can drop into a game or a daemon, and a C ABI for hosts that are not
-Python. With the opt-in JIT it also beats CPython on recursion; without it, it is
-about 2x behind on most numeric code.
+Python. With the opt-in JIT it beats CPython 12x on recursion; on loop-heavy
+numeric code it is about 1.5x behind.
 
 ## What you get
 
@@ -129,8 +129,7 @@ Build it and the example, with MSVC (a Developer Command Prompt, or `vcvars64.ba
 
 ```bat
 cargo build --release
-cl /nologo /I include examples\game_host.c /link /LIBPATH:target
-elease kaelo.lib ws2_32.lib advapi32.lib ntdll.lib userenv.lib bcrypt.lib user32.lib ole32.lib
+cl /nologo /I include examples\game_host.c /link /LIBPATH:target\release kaelo.lib ws2_32.lib advapi32.lib ntdll.lib userenv.lib bcrypt.lib user32.lib ole32.lib
 game_host.exe
 ```
 
@@ -208,26 +207,29 @@ Two execution paths:
 
 | Workload | interpreter | `--jit` | CPython | jit vs CPython |
 |---|---|---|---|---|
-| recursive fib(25) | 33 ms | **2.1 ms** | 15.0 ms | **7x faster** |
-| 10M-iteration integer loop | 1189 ms | 1127 ms | 587 ms | 1.9x slower |
-| 1000x1000 nested loop | 134 ms | 152 ms | 71 ms | 2.1x slower |
-| build + sum a 200k array | 37 ms | 41 ms | 21 ms | 2.0x slower |
+| recursive fib(25) | 31 ms | **1.2 ms** | 15.0 ms | **12x faster** |
+| 10M-iteration integer loop | 884 ms | 878 ms | 587 ms | 1.5x slower |
+| 1000x1000 nested loop | 105 ms | 104 ms | 71 ms | 1.5x slower |
+| build + sum a 200k array | 34 ms | 33 ms | 21 ms | 1.6x slower |
 
 The interpreter is the default because it implements every guarantee. The JIT is
 an opt-in accelerator (`kaelo jit`) that compiles functions with integer bodies to
-native code; it does not implement checked overflow or the step limit, so it is
-only offered explicitly. It is strongest on recursion, which is what it is for.
+native code. A function that touches globals, strings, arrays or natives, or calls
+a function that is not compiled yet, stays in the interpreter. JIT code does not
+implement checked overflow or the step limit, and dividing by zero in it traps the
+process, so it is only offered explicitly. It is strongest on recursion, which is
+what it is for. It runs on Windows, Linux and macOS (x86_64 and arm64).
 
 **Where kaelo stands.** Two paths, and the table above is the whole story: the
 interpreter is complete and carries every guarantee; the JIT is an opt-in
-accelerator that is 7x ahead of CPython on recursion and no faster elsewhere.
+accelerator that is 12x ahead of CPython on recursion and no faster elsewhere.
 The remaining work for v0.2 is the top-level chunk (an `__main` wrapper with
 globals through a pointer, measured at 82x on a loop) and an unboxed value stack.
 
 ## Status
 
 0.1. The language, memory-safety rules, embedding API, C ABI and CLI are complete
-and covered by 23 tests. The standard library covers strings, arrays, math,
+and covered by 33 tests. The standard library covers strings, arrays, math,
 seeded random and the clock. Nested `fn` declarations
 are not supported, and the JIT does not implement checked overflow or the step
 limit, which is why it is opt-in.
