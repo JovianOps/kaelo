@@ -12,7 +12,7 @@ fn compile_fn(src: &str, name: &str, n_params: usize) -> Option<kaelo::jit::JitC
     // find the function's chunk among the constants
     for f in &compiled.fns {
         if f.name == name {
-            return kaelo::jit::compile(&f.chunk, n_params, &std::collections::HashSet::new());
+            return kaelo::jit::compile(&f.chunk, n_params, &std::collections::HashMap::new());
         }
     }
     None

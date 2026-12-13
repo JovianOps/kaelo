@@ -543,8 +543,7 @@ impl Compiler {
                             self.expr(a, ctx)?;
                         }
                         let gid = self.name_id(name);
-                        ctx.emit(Op::LoadGlobal(gid));
-                        ctx.emit(Op::Call(args.len() as u32));
+                        ctx.emit(Op::CallGlobal(gid, args.len() as u32));
                         return Ok(());
                     }
                 }
