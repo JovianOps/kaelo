@@ -1,5 +1,5 @@
 //! JIT spike: compile `fn add(a: i64, b: i64) -> i64 { a + b }` with Cranelift,
-//! copy the emitted code into RWX memory, and call it.
+//! copy the emitted code into executable memory, and call it.
 
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, Signature, UserFuncName, types};
@@ -7,19 +7,6 @@ use cranelift_codegen::isa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-
-extern "system" {
-    fn VirtualAlloc(addr: *const u8, size: usize, ty: u32, protect: u32) -> *mut u8;
-}
-const MEM_COMMIT: u32 = 0x1000;
-const MEM_RESERVE: u32 = 0x2000;
-const PAGE_EXECUTE_READWRITE: u32 = 0x40;
-
-unsafe fn alloc_exec(len: usize) -> *mut u8 {
-    let p = VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    assert!(!p.is_null(), "VirtualAlloc failed");
-    p
-}
 
 fn make_isa() -> Option<std::sync::Arc<dyn isa::TargetIsa>> {
     let mut flag_builder = settings::builder();
@@ -66,11 +53,8 @@ fn compile_add() -> Option<extern "C" fn(i64, i64) -> i64> {
     for b in buf.iter() { print!(" {:02x}", b); }
     println!();
 
-    let mem = unsafe { alloc_exec(buf.len()) };
-    unsafe {
-        std::ptr::copy_nonoverlapping(buf.as_ptr(), mem, buf.len());
-        Some(std::mem::transmute::<*mut u8, extern "C" fn(i64, i64) -> i64>(mem))
-    }
+    let mem = kaelo::jit::install(buf);
+    Some(unsafe { std::mem::transmute::<*const u8, extern "C" fn(i64, i64) -> i64>(mem) })
 }
 
 fn main() {

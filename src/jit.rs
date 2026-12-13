@@ -1,9 +1,10 @@
 //! Lowering a kaelo `Chunk` to Cranelift IR.
 //!
-//! Scope: integer-only functions with parameters, locals, arithmetic,
-//! comparisons, `if`/`while` control flow and `return`. Anything else (globals,
-//! calls, arrays, structs, floats) makes `compile` return None and the caller
-//! falls back to the interpreter.
+//! Scope: integer-only functions — parameters, locals, arithmetic,
+//! comparisons, `if`/`while` control flow, `return`, and direct calls to
+//! functions that are already compiled. Anything else (globals, natives,
+//! strings, arrays, structs, floats) makes `compile` return None and the
+//! caller falls back to the interpreter.
 
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -27,9 +28,6 @@ impl JitCode {
     /// Call with `n` i64 arguments; `fns` is the call table (one slot per
     /// global id). Arguments go in registers, not through an argv array.
     pub unsafe fn call(&self, args: &[i64], fns: *const *const u8) -> i64 {
-        if std::env::var("KAELO_TRACE").is_ok() {
-            eprintln!("[jit call] args={:?} fns={:p}", args, fns);
-        }
         match args.len() {
         0 => {
             let f: extern "C" fn(i64, *const *const u8) -> i64 = std::mem::transmute(self.ptr);
@@ -72,19 +70,88 @@ impl JitCode {
     }
 }
 
-extern "system" {
-    fn VirtualAlloc(addr: *const u8, size: usize, ty: u32, protect: u32) -> *mut u8;
-}
-const MEM_COMMIT: u32 = 0x1000;
-const MEM_RESERVE: u32 = 0x2000;
-const PAGE_EXECUTE_READWRITE: u32 = 0x40;
-
-fn alloc_exec(len: usize) -> *mut u8 {
+/// Copy machine code into fresh executable memory and return its address.
+/// The memory is never freed: compiled functions live as long as the process.
+pub fn install(code: &[u8]) -> *const u8 {
+    let mem = os::alloc_writable(code.len());
     unsafe {
-        let p = VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        std::ptr::copy_nonoverlapping(code.as_ptr(), mem, code.len());
+        os::make_executable(mem, code.len());
+    }
+    mem
+}
+
+#[cfg(windows)]
+mod os {
+    extern "system" {
+        fn VirtualAlloc(addr: *const u8, size: usize, ty: u32, protect: u32) -> *mut u8;
+        fn VirtualProtect(addr: *const u8, size: usize, protect: u32, old: *mut u32) -> i32;
+        fn GetCurrentProcess() -> *mut u8;
+        fn FlushInstructionCache(process: *mut u8, addr: *const u8, size: usize) -> i32;
+    }
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+
+    pub fn alloc_writable(len: usize) -> *mut u8 {
+        let p = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
         assert!(!p.is_null(), "VirtualAlloc failed");
         p
     }
+
+    pub unsafe fn make_executable(p: *mut u8, len: usize) {
+        let mut old = 0u32;
+        assert!(VirtualProtect(p, len, PAGE_EXECUTE_READ, &mut old) != 0, "VirtualProtect failed");
+        FlushInstructionCache(GetCurrentProcess(), p, len);
+    }
+}
+
+#[cfg(unix)]
+mod os {
+    extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+    }
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const PROT_EXEC: i32 = 4;
+    const MAP_PRIVATE: i32 = 0x02;
+    #[cfg(target_os = "linux")]
+    const MAP_ANON: i32 = 0x20;
+    #[cfg(not(target_os = "linux"))]
+    const MAP_ANON: i32 = 0x1000; // macOS and the BSDs
+
+    pub fn alloc_writable(len: usize) -> *mut u8 {
+        let p = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0) };
+        assert!(p as isize != -1, "mmap failed");
+        p
+    }
+
+    pub unsafe fn make_executable(p: *mut u8, len: usize) {
+        // W^X: write first, then flip to read+exec (arm64 macOS forbids RWX)
+        assert!(mprotect(p, len, PROT_READ | PROT_EXEC) == 0, "mprotect failed");
+        flush_icache(p, len);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    unsafe fn flush_icache(p: *mut u8, len: usize) {
+        extern "C" {
+            fn sys_icache_invalidate(start: *mut u8, len: usize);
+        }
+        sys_icache_invalidate(p, len);
+    }
+
+    #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+    unsafe fn flush_icache(p: *mut u8, len: usize) {
+        extern "C" {
+            fn __clear_cache(start: *mut u8, end: *mut u8);
+        }
+        __clear_cache(p, p.add(len));
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe fn flush_icache(_p: *mut u8, _len: usize) {} // x86 keeps caches coherent
 }
 
 pub fn isa() -> Option<Arc<dyn isa::TargetIsa>> {
@@ -100,10 +167,13 @@ type V = cranelift_codegen::ir::Value;
 
 /// Compile `chunk` as `fn(argc: i64, argv: *const i64) -> i64`.
 /// Returns None when the chunk uses anything this backend does not support.
+/// `callable` maps the global id of every function this code may call to its
+/// arity: only functions whose native code is already in the call table (or
+/// the function being compiled), so a table slot is never null when called.
 pub fn compile(
     chunk: &Chunk,
     n_params: usize,
-    fn_gids: &std::collections::HashSet<u32>,
+    callable: &std::collections::HashMap<u32, usize>,
 ) -> Option<JitCode> {
     for c in &chunk.consts {
         match c {
@@ -175,7 +245,6 @@ pub fn compile(
 
     let mut st: Vec<V> = Vec::new();
     let mut result: Option<V> = None;
-    let mut last_global: Option<u32> = None;
     let mut sig_cache: Vec<Option<cranelift_codegen::ir::SigRef>> = Vec::new();
 
     for (ip, op) in code.iter().enumerate() {
@@ -223,8 +292,31 @@ pub fn compile(
                     Op::Add => builder.ins().iadd(a, b),
                     Op::Sub => builder.ins().isub(a, b),
                     Op::Mul => builder.ins().imul(a, b),
-                    Op::Div => builder.ins().sdiv(a, b),
-                    Op::Mod => builder.ins().srem(a, b),
+                    Op::Div => {
+                        // checked: interpreter rejects div-by-zero and MIN/-1
+                        let is_zero = builder.ins().icmp_imm_s(IntCC::Equal, b, 0);
+                        let trap = builder.create_block();
+                        let ok = builder.create_block();
+                        builder.ins().brif(is_zero, trap, &[], ok, &[]);
+                        builder.switch_to_block(trap);
+                        builder.ins().trap(cranelift_codegen::ir::TrapCode::INTEGER_OVERFLOW);
+                        builder.switch_to_block(ok);
+                        builder.seal_block(trap);
+                        builder.seal_block(ok);
+                        builder.ins().sdiv(a, b)
+                    }
+                    Op::Mod => {
+                        let is_zero = builder.ins().icmp_imm_s(IntCC::Equal, b, 0);
+                        let trap = builder.create_block();
+                        let ok = builder.create_block();
+                        builder.ins().brif(is_zero, trap, &[], ok, &[]);
+                        builder.switch_to_block(trap);
+                        builder.ins().trap(cranelift_codegen::ir::TrapCode::INTEGER_OVERFLOW);
+                        builder.switch_to_block(ok);
+                        builder.seal_block(trap);
+                        builder.seal_block(ok);
+                        builder.ins().srem(a, b)
+                    }
                     Op::Eq => builder.ins().icmp(IntCC::Equal, a, b),
                     Op::Ne => builder.ins().icmp(IntCC::NotEqual, a, b),
                     Op::Lt => builder.ins().icmp(IntCC::SignedLessThan, a, b),
@@ -235,32 +327,19 @@ pub fn compile(
                 };
                 st.push(v);
             }
-            Op::LoadGlobal(g) => {
-                // only allowed in callee position: args, LoadGlobal, Call
-                if !matches!(code.get(ip + 1), Some(Op::Call(_))) {
-                    return None; // a real global read: not lowered yet
-                }
-                last_global = Some(*g);
-                st.push(builder.ins().iconst(types::I64, 0)); // callee slot
-            }
-            Op::Call(argc) => {
-                let gid = last_global?;
-                if !fn_gids.contains(&gid) {
-                    return None; // callee is not a function: not compilable
-                }
-                let idx = gid as i64;
+            Op::CallGlobal(gid, argc) => {
+                let gid = *gid;
                 let argc = *argc as usize;
-                // the callee placeholder was pushed LAST (args, LoadGlobal, Call),
-                // so it is on top: pop it first, then the arguments
-                if st.pop().is_none() {
-                    return None;
+                if callable.get(&gid) != Some(&argc) {
+                    return None; // not compiled yet, a native, or wrong arity
                 }
                 let mut argv_vals: Vec<V> = Vec::with_capacity(argc);
                 for _ in 0..argc {
                     argv_vals.push(st.pop()?);
                 }
                 argv_vals.reverse();
-                let addr = builder.ins().iadd_imm(table_v, idx * 8);
+                let idx = gid as i64;
+                let addr = builder.ins().iadd_imm_s(table_v, idx * 8);
                 let fp = builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
                 if sig_cache.len() <= argc {
                     sig_cache.resize(argc + 1, None);
@@ -283,9 +362,6 @@ pub fn compile(
                 let argc_v = builder.ins().iconst(types::I64, argc as i64);
                 let mut args: Vec<V> = vec![argc_v, table_v];
                 args.extend(argv_vals);
-                if std::env::var("KAELO_TRACE").is_ok() {
-                    eprintln!("[jit call] gid={} idx={} argc={}", gid, idx, argc);
-                }
                 let call = builder.ins().call_indirect(callee_sig, fp, &args);
                 st.push(builder.inst_results(call)[0]);
             }
@@ -366,9 +442,5 @@ pub fn compile(
     if buf.is_empty() {
         return None;
     }
-    let mem = alloc_exec(buf.len());
-    unsafe {
-        std::ptr::copy_nonoverlapping(buf.as_ptr(), mem, buf.len());
-        Some(JitCode { ptr: mem, len: buf.len() })
-    }
+    Some(JitCode { ptr: install(buf), len: buf.len() })
 }

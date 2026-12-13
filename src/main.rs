@@ -14,7 +14,9 @@ fn main() {
                 eprintln!("usage: kaelo eval <code>");
                 std::process::exit(1);
             }
-            match kaelo::Engine::new().run(&args[1]) {
+            let mut e = kaelo::Engine::new();
+            e.vm.jit_enabled = true;
+            match e.run(&args[1]) {
                 Ok(v) => println!("{}", v.render()),
                 Err(e) => {
                     eprintln!("error: {}", e);
